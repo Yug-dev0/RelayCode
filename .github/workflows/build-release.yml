@@ -1,0 +1,492 @@
+name: Build and Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release semver version
+        required: true
+        default: "0.1.16"
+        type: string
+      tag:
+        description: GitHub Release tag
+        required: true
+        default: "v0.1.16"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build_bundle:
+    name: Build JS bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RELAYCODE_TELEMETRY_CHANNEL: dev
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=relaycode... --filter=@relaycode/web... --filter=@relaycode/desktop... --filter=@relaycode/scripts...
+
+      - name: Prepare public configuration
+        run: |
+          if [[ ! -f .env && -f .env.example ]]; then
+            cp .env.example .env
+          fi
+          node scripts/update-release-package-versions.ts "${{ inputs.version }}"
+
+      - name: Build bundle
+        run: vp run build:desktop:bundle
+
+      - name: Stage web asset manifest
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
+
+      - name: Upload JS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: js-bundle
+          path: |
+            apps/server/dist
+            apps/desktop/dist-electron
+          if-no-files-found: error
+          retention-days: 1
+
+  mac_arm64:
+    name: Desktop & CLI macOS arm64
+    needs: [build_bundle]
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      RELAYCODE_TELEMETRY_CHANNEL: dev
+      RELAYCODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@relaycode/desktop... --filter=relaycode... --filter=@relaycode/scripts...
+          save-pnpm-store: true
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - name: Align versions & download JS bundle
+        run: |
+          if [[ ! -f .env && -f .env.example ]]; then
+            cp .env.example .env
+          fi
+          node scripts/update-release-package-versions.ts "${{ inputs.version }}"
+
+      - name: Download JS bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: js-bundle
+          path: apps
+
+      - name: Restore web asset manifest
+        run: |
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+      - name: Build resource monitor
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Apply web client branding
+        run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+
+      - name: Build CLI archive
+        run: |
+          node apps/server/scripts/cli.ts build-exe --verbose
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/darwin-arm64"
+          cp native/resource-monitor/target/aarch64-apple-darwin/release/relaycode-resource-monitor \
+            "$RUNNER_TEMP/cli-resource-monitor/darwin-arm64/relaycode-resource-monitor"
+          node scripts/build-cli-archive.ts \
+            --platform mac \
+            --arch arm64 \
+            --version "${{ inputs.version }}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+
+      - name: Build macOS arm64 desktop
+        run: |
+          node scripts/build-desktop-artifact.ts \
+            --platform mac \
+            --target dmg \
+            --arch arm64 \
+            --build-version "${{ inputs.version }}" \
+            --skip-build \
+            --verbose
+
+      - name: Collect assets
+        run: |
+          mkdir -p release-publish
+          shopt -s nullglob
+          for f in release/*.dmg release/*.zip release/*.blockmap release/*.yml release-cli/*; do
+            cp "$f" release-publish/
+          done
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mac-arm64
+          path: release-publish/*
+          if-no-files-found: error
+          compression-level: 0
+
+  mac_x64:
+    name: Desktop macOS x64
+    needs: [build_bundle]
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      RELAYCODE_TELEMETRY_CHANNEL: dev
+      RELAYCODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Rosetta for macOS x64
+        run: |
+          if [[ "$(uname -m)" == "arm64" ]] && ! /usr/bin/arch -x86_64 /usr/bin/true; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@relaycode/desktop... --filter=relaycode... --filter=@relaycode/scripts...
+          save-pnpm-store: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: x86_64-apple-darwin
+
+      - name: Align versions
+        run: |
+          if [[ ! -f .env && -f .env.example ]]; then
+            cp .env.example .env
+          fi
+          node scripts/update-release-package-versions.ts "${{ inputs.version }}"
+
+      - name: Download JS bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: js-bundle
+          path: apps
+
+      - name: Restore web asset manifest
+        run: |
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+      - name: Build resource monitor
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-apple-darwin
+
+      - name: Build macOS x64 desktop
+        run: |
+          node scripts/build-desktop-artifact.ts \
+            --platform mac \
+            --target dmg \
+            --arch x64 \
+            --build-version "${{ inputs.version }}" \
+            --skip-build \
+            --verbose
+
+      - name: Collect assets
+        run: |
+          mkdir -p release-publish
+          shopt -s nullglob
+          for f in release/*.dmg release/*.zip release/*.blockmap release/*.yml; do
+            cp "$f" release-publish/
+          done
+          for manifest in release-publish/*-mac.yml; do
+            mv "$manifest" "${manifest%.yml}-x64.yml"
+          done
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mac-x64
+          path: release-publish/*
+          if-no-files-found: error
+          compression-level: 0
+
+  linux_x64:
+    name: Desktop & CLI Linux x64
+    needs: [build_bundle]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RELAYCODE_TELEMETRY_CHANNEL: dev
+      RELAYCODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick patchelf
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@relaycode/desktop... --filter=relaycode... --filter=@relaycode/scripts...
+          save-pnpm-store: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Align versions
+        run: |
+          if [[ ! -f .env && -f .env.example ]]; then
+            cp .env.example .env
+          fi
+          node scripts/update-release-package-versions.ts "${{ inputs.version }}"
+
+      - name: Download JS bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: js-bundle
+          path: apps
+
+      - name: Restore web asset manifest
+        run: |
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+      - name: Build resource monitor
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
+
+      - name: Apply web client branding
+        run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+
+      - name: Build CLI archive
+        run: |
+          node apps/server/scripts/cli.ts build-exe --verbose
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-x64"
+          cp native/resource-monitor/target/x86_64-unknown-linux-gnu/release/relaycode-resource-monitor \
+            "$RUNNER_TEMP/cli-resource-monitor/linux-x64/relaycode-resource-monitor"
+          node scripts/build-cli-archive.ts \
+            --platform linux \
+            --arch x64 \
+            --version "${{ inputs.version }}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+
+      - name: Upload Linux CLI for WSL
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux-x64
+          path: release-cli/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Build Linux x64 desktop
+        run: |
+          node scripts/build-desktop-artifact.ts \
+            --platform linux \
+            --target AppImage \
+            --arch x64 \
+            --build-version "${{ inputs.version }}" \
+            --skip-build \
+            --verbose
+
+      - name: Collect assets
+        run: |
+          mkdir -p release-publish
+          shopt -s nullglob
+          for f in release/*.AppImage release/*.deb release/*.blockmap release/*.yml release-cli/*; do
+            cp "$f" release-publish/
+          done
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: release-publish/*
+          if-no-files-found: error
+          compression-level: 0
+
+  win_x64:
+    name: Desktop & CLI Windows x64
+    needs: [build_bundle, linux_x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RELAYCODE_TELEMETRY_CHANNEL: dev
+      RELAYCODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@relaycode/desktop... --filter=relaycode... --filter=@relaycode/scripts...
+          save-pnpm-store: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install cargo-xwin
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin@0.23.1
+
+      - name: Align versions
+        run: |
+          if [[ ! -f .env && -f .env.example ]]; then
+            cp .env.example .env
+          fi
+          node scripts/update-release-package-versions.ts "${{ inputs.version }}"
+
+      - name: Download JS bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: js-bundle
+          path: apps
+
+      - name: Download Linux CLI archive for WSL
+        uses: actions/download-artifact@v4
+        with:
+          name: cli-linux-x64
+          path: wsl-runtime
+
+      - name: Restore web asset manifest
+        run: |
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+      - name: Build resource monitor
+        run: cargo xwin build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Apply web client branding
+        run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+
+      - name: Download Windows Node.js for CLI
+        run: |
+          set -euo pipefail
+          NODE_VER="$(node -p 'require("./package.json").engines.node')"
+          name="node-v$NODE_VER-win-x64"
+          dir="$RUNNER_TEMP/node-download"
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/tsdown/node/v$NODE_VER/win-x64"
+          mkdir -p "$dir" "$dest"
+          curl -fsSL --retry 5 -o "$dir/$name.zip" "https://nodejs.org/dist/v$NODE_VER/$name.zip"
+          unzip -p "$dir/$name.zip" "$name/node.exe" > "$dest/node.exe"
+
+      - name: Build Windows CLI archive
+        run: |
+          node apps/server/scripts/cli.ts build-exe --verbose --target win-x64
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/win32-x64"
+          cp native/resource-monitor/target/x86_64-pc-windows-msvc/release/relaycode-resource-monitor.exe \
+            "$RUNNER_TEMP/cli-resource-monitor/win32-x64/relaycode-resource-monitor.exe"
+          node scripts/build-cli-archive.ts \
+            --platform win \
+            --arch x64 \
+            --version "${{ inputs.version }}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+
+      - name: Build Windows x64 desktop
+        run: |
+          node scripts/build-desktop-artifact.ts \
+            --platform win \
+            --target nsis \
+            --arch x64 \
+            --build-version "${{ inputs.version }}" \
+            --skip-build \
+            --verbose \
+            --wsl-runtime wsl-runtime/relaycode-*-linux-x64.tar.gz
+
+      - name: Collect assets
+        run: |
+          mkdir -p release-publish
+          shopt -s nullglob
+          for f in release/*.exe release/*.blockmap release/*.yml release-cli/*; do
+            cp "$f" release-publish/
+          done
+          for manifest in release-publish/*.yml; do
+            [[ "$manifest" == */builder-debug.yml ]] && continue
+            mv "$manifest" "${manifest%.yml}-win-x64.yml"
+          done
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-win-x64
+          path: release-publish/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish_release:
+    name: Publish GitHub Release
+    needs: [build_bundle, mac_arm64, mac_x64, linux_x64, win_x64]
+    if: ${{ !cancelled() && needs.build_bundle.result == 'success' && (needs.mac_arm64.result == 'success' || needs.mac_x64.result == 'success' || needs.linux_x64.result == 'success' || needs.win_x64.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          rm -f builder-debug*.yml
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          VERSION="${{ inputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "RelayCode $TAG" \
+              --notes "RelayCode $VERSION desktop installers and CLI runtime archives (macOS Apple Silicon & Intel, Windows x64, Linux x86_64 AppImage & Debian package)." \
+              --latest
+          fi
