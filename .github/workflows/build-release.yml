@@ -20,7 +20,7 @@ permissions:
 jobs:
   build_bundle:
     name: Build JS bundle
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       RELAYCODE_TELEMETRY_CHANNEL: dev
@@ -60,101 +60,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  mac_arm64:
-    name: Desktop & CLI macOS arm64
+  mac:
+    name: Desktop & CLI macOS (arm64 + x64)
     needs: [build_bundle]
     runs-on: macos-15
-    timeout-minutes: 45
-    env:
-      RELAYCODE_TELEMETRY_CHANNEL: dev
-      RELAYCODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-ci-deps
-        with:
-          install-args: --filter=@relaycode/desktop... --filter=relaycode... --filter=@relaycode/scripts...
-          save-pnpm-store: true
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          targets: aarch64-apple-darwin
-
-      - name: Align versions & download JS bundle
-        run: |
-          if [[ ! -f .env && -f .env.example ]]; then
-            cp .env.example .env
-          fi
-          node scripts/update-release-package-versions.ts "${{ inputs.version }}"
-
-      - name: Download JS bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: js-bundle
-          path: apps
-
-      - name: Restore web asset manifest
-        run: |
-          client=apps/server/dist/client
-          if [[ -f "$client/vite-manifest.release.json" ]]; then
-            mkdir -p "$client/.vite"
-            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
-          fi
-
-      - name: Build resource monitor
-        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
-
-      - name: Apply web client branding
-        run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
-
-      - name: Build CLI archive
-        run: |
-          node apps/server/scripts/cli.ts build-exe --verbose
-          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/darwin-arm64"
-          cp native/resource-monitor/target/aarch64-apple-darwin/release/relaycode-resource-monitor \
-            "$RUNNER_TEMP/cli-resource-monitor/darwin-arm64/relaycode-resource-monitor"
-          node scripts/build-cli-archive.ts \
-            --platform mac \
-            --arch arm64 \
-            --version "${{ inputs.version }}" \
-            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
-            --output-dir release-cli
-
-      - name: Build macOS arm64 desktop
-        run: |
-          node scripts/build-desktop-artifact.ts \
-            --platform mac \
-            --target dmg \
-            --arch arm64 \
-            --build-version "${{ inputs.version }}" \
-            --skip-build \
-            --verbose
-
-      - name: Collect assets
-        run: |
-          mkdir -p release-publish
-          shopt -s nullglob
-          for f in release/*.dmg release/*.zip release/*.blockmap release/*.yml release-cli/*; do
-            cp "$f" release-publish/
-          done
-
-      - name: Upload assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-mac-arm64
-          path: release-publish/*
-          if-no-files-found: error
-          compression-level: 0
-
-  mac_x64:
-    name: Desktop macOS x64
-    needs: [build_bundle]
-    runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       RELAYCODE_TELEMETRY_CHANNEL: dev
       RELAYCODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
@@ -172,13 +82,13 @@ jobs:
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=@relaycode/desktop... --filter=relaycode... --filter=@relaycode/scripts...
-          save-pnpm-store: false
+          save-pnpm-store: true
 
-      - name: Setup Rust
+      - name: Setup Rust (arm64 + x64)
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-          targets: x86_64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Align versions
         run: |
@@ -201,8 +111,42 @@ jobs:
             mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
           fi
 
-      - name: Build resource monitor
-        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-apple-darwin
+      - name: Build resource monitor (arm64 + x64)
+        run: |
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-apple-darwin
+
+      - name: Apply web client branding
+        run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+
+      - name: Build macOS arm64 CLI archive
+        run: |
+          node apps/server/scripts/cli.ts build-exe --verbose
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/darwin-arm64"
+          cp native/resource-monitor/target/aarch64-apple-darwin/release/relaycode-resource-monitor \
+            "$RUNNER_TEMP/cli-resource-monitor/darwin-arm64/relaycode-resource-monitor"
+          node scripts/build-cli-archive.ts \
+            --platform mac \
+            --arch arm64 \
+            --version "${{ inputs.version }}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+
+      - name: Build macOS arm64 desktop
+        run: |
+          node scripts/build-desktop-artifact.ts \
+            --platform mac \
+            --target dmg \
+            --arch arm64 \
+            --build-version "${{ inputs.version }}" \
+            --skip-build \
+            --verbose
+          mkdir -p release-publish
+          shopt -s nullglob
+          for f in release/*.dmg release/*.zip release/*.blockmap release/*.yml; do
+            cp "$f" release-publish/
+          done
+          rm -rf release/*
 
       - name: Build macOS x64 desktop
         run: |
@@ -213,22 +157,21 @@ jobs:
             --build-version "${{ inputs.version }}" \
             --skip-build \
             --verbose
-
-      - name: Collect assets
-        run: |
-          mkdir -p release-publish
           shopt -s nullglob
-          for f in release/*.dmg release/*.zip release/*.blockmap release/*.yml; do
+          for f in release/*.dmg release/*.zip release/*.blockmap; do
             cp "$f" release-publish/
           done
-          for manifest in release-publish/*-mac.yml; do
-            mv "$manifest" "${manifest%.yml}-x64.yml"
+          for manifest in release/*-mac.yml; do
+            cp "$manifest" "release-publish/$(basename "${manifest%.yml}-x64.yml")"
+          done
+          for f in release-cli/*; do
+            cp "$f" release-publish/
           done
 
-      - name: Upload assets
+      - name: Upload macOS assets
         uses: actions/upload-artifact@v4
         with:
-          name: release-mac-x64
+          name: release-mac
           path: release-publish/*
           if-no-files-found: error
           compression-level: 0
@@ -236,7 +179,7 @@ jobs:
   linux_x64:
     name: Desktop & CLI Linux x64
     needs: [build_bundle]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       RELAYCODE_TELEMETRY_CHANNEL: dev
@@ -340,7 +283,7 @@ jobs:
   win_x64:
     name: Desktop & CLI Windows x64
     needs: [build_bundle, linux_x64]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       RELAYCODE_TELEMETRY_CHANNEL: dev
@@ -456,9 +399,9 @@ jobs:
 
   publish_release:
     name: Publish GitHub Release
-    needs: [build_bundle, mac_arm64, mac_x64, linux_x64, win_x64]
-    if: ${{ !cancelled() && needs.build_bundle.result == 'success' && (needs.mac_arm64.result == 'success' || needs.mac_x64.result == 'success' || needs.linux_x64.result == 'success' || needs.win_x64.result == 'success') }}
-    runs-on: ubuntu-latest
+    needs: [build_bundle, mac, linux_x64, win_x64]
+    if: ${{ !cancelled() && (success() || failure()) && needs.build_bundle.result == 'success' && (needs.mac.result == 'success' || needs.linux_x64.result == 'success' || needs.win_x64.result == 'success') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
