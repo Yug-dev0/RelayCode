@@ -1,0 +1,14 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "ARK85ZXQ4Z.com.yugdev0.relaycode",
+          "ARK85ZXQ4Z.com.yugdev0.relaycode.preview",
+          "ARK85ZXQ4Z.com.yugdev0.relaycode.dev"
+        ],
+        "components": [{ "/": "/threads/*" }]
+      }
+    ]
+  }
+}

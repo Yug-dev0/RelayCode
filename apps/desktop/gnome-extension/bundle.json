@@ -1,0 +1,10 @@
+{
+  "uuid": "yug.dev04@gmail.com",
+  "files": [
+    "metadata.json",
+    "extension.js",
+    "captureService.js",
+    "captureFeedback.js",
+    "feedbackGeometry.js"
+  ]
+}
